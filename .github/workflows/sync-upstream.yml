@@ -1,0 +1,146 @@
+name: Sync Upstream develop
+
+on:
+  schedule:
+    # Run daily at 02:00 Beijing Time (UTC+8) -> 18:00 UTC
+    - cron: '0 18 * * *'
+  workflow_dispatch:
+    inputs:
+      force_reset:
+        description: 'Force reset develop to ROCm/rocm-libraries:develop if diverged'
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: sync-upstream-develop
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    name: Sync develop with ROCm/rocm-libraries
+    runs-on: ubuntu-latest
+    steps:
+      - name: Disable inherited upstream CI workflows on fork
+        env:
+          GH_TOKEN: ${{ secrets.SYNC_PAT || github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          SELF_PATH=".github/workflows/sync-upstream.yml"
+          disabled_count=0
+          page=1
+          while :; do
+            resp=$(curl -fsSL \
+              -H "Accept: application/vnd.github+json" \
+              -H "Authorization: Bearer ${GH_TOKEN}" \
+              -H "X-GitHub-Api-Version: 2022-11-28" \
+              "https://api.github.com/repos/${REPO}/actions/workflows?per_page=100&page=${page}")
+            count=$(echo "${resp}" | jq '.workflows | length')
+            if [ "${count}" -eq 0 ]; then
+              break
+            fi
+            ids=$(echo "${resp}" | jq -r --arg self "${SELF_PATH}" \
+              '.workflows[] | select(.state == "active" and .path != $self) | "\(.id)\t\(.path)"')
+            if [ -n "${ids}" ]; then
+              while IFS=$'	' read -r wf_id wf_path; do
+                [ -z "${wf_id}" ] && continue
+                echo "Disabling inherited workflow: ${wf_path} (id=${wf_id})"
+                curl -fsSL -X PUT \
+                  -H "Accept: application/vnd.github+json" \
+                  -H "Authorization: Bearer ${GH_TOKEN}" \
+                  -H "X-GitHub-Api-Version: 2022-11-28" \
+                  "https://api.github.com/repos/${REPO}/actions/workflows/${wf_id}/disable" < /dev/null
+                disabled_count=$((disabled_count + 1))
+              done <<< "${ids}"
+            fi
+            if [ "${count}" -lt 100 ]; then
+              break
+            fi
+            page=$((page + 1))
+          done
+          echo "Disabled ${disabled_count} active upstream workflow(s)."
+
+      - name: Sync develop branch from ROCm/rocm-libraries
+        env:
+          GH_TOKEN: ${{ secrets.SYNC_PAT || github.token }}
+          REPO: ${{ github.repository }}
+          UPSTREAM_REPO: ROCm/rocm-libraries
+          TARGET_BRANCH: develop
+          FORCE_RESET: ${{ inputs.force_reset || false }}
+        run: |
+          set -euo pipefail
+
+          upstream_sha=$(curl -fsSL \
+            -H "Accept: application/vnd.github+json" \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            "https://api.github.com/repos/${UPSTREAM_REPO}/git/ref/heads/${TARGET_BRANCH}" | jq -r '.object.sha')
+          before_sha=$(curl -fsSL \
+            -H "Accept: application/vnd.github+json" \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            "https://api.github.com/repos/${REPO}/git/ref/heads/${TARGET_BRANCH}" | jq -r '.object.sha')
+
+          echo "Upstream (${UPSTREAM_REPO}:${TARGET_BRANCH}): ${upstream_sha}"
+          echo "Fork before (${REPO}:${TARGET_BRANCH}):      ${before_sha}"
+
+          if [ "${before_sha}" = "${upstream_sha}" ]; then
+            sync_mode="already-up-to-date"
+            sync_msg="Branch ${TARGET_BRANCH} is already identical to ${UPSTREAM_REPO}:${TARGET_BRANCH}."
+            echo "${sync_msg}"
+          elif [ "${FORCE_RESET}" = "true" ]; then
+            http_code=$(curl -sS -o /tmp/sync_resp.json -w "%{http_code}" -X PATCH \
+              -H "Accept: application/vnd.github+json" \
+              -H "Authorization: Bearer ${GH_TOKEN}" \
+              -H "X-GitHub-Api-Version: 2022-11-28" \
+              "https://api.github.com/repos/${REPO}/git/refs/heads/${TARGET_BRANCH}" \
+              -d "{\"sha\":\"${upstream_sha}\",\"force\":true}")
+            if [ "${http_code}" != "200" ]; then
+              echo "Force reset failed (HTTP ${http_code}):"
+              cat /tmp/sync_resp.json
+              exit 1
+            fi
+            sync_mode="force-reset"
+            sync_msg="Force-reset ${TARGET_BRANCH} to ${upstream_sha}."
+            echo "${sync_msg}"
+          else
+            http_code=$(curl -sS -o /tmp/sync_resp.json -w "%{http_code}" -X POST \
+              -H "Accept: application/vnd.github+json" \
+              -H "Authorization: Bearer ${GH_TOKEN}" \
+              -H "X-GitHub-Api-Version: 2022-11-28" \
+              "https://api.github.com/repos/${REPO}/merge-upstream" \
+              -d "{\"branch\":\"${TARGET_BRANCH}\"}")
+            if [ "${http_code}" != "200" ]; then
+              echo "merge-upstream failed (HTTP ${http_code}):"
+              cat /tmp/sync_resp.json
+              exit 1
+            fi
+            sync_mode=$(jq -r '.merge_type // "synced"' /tmp/sync_resp.json)
+            sync_msg=$(jq -r '.message // ""' /tmp/sync_resp.json)
+            echo "Result (${sync_mode}): ${sync_msg}"
+          fi
+
+          after_sha=$(curl -fsSL \
+            -H "Accept: application/vnd.github+json" \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            "https://api.github.com/repos/${REPO}/git/ref/heads/${TARGET_BRANCH}" | jq -r '.object.sha')
+
+          echo "Fork after  (${REPO}:${TARGET_BRANCH}):      ${after_sha}"
+
+          {
+            echo "### Upstream Sync Summary"
+            echo ""
+            echo "| Item | Value |"
+            echo "| --- | --- |"
+            echo "| Upstream | \`${UPSTREAM_REPO}:${TARGET_BRANCH}\` (\`${upstream_sha}\`) |"
+            echo "| Fork Before | \`${before_sha}\` |"
+            echo "| Fork After | \`${after_sha}\` |"
+            echo "| Sync Mode | \`${sync_mode}\` |"
+            echo "| Message | ${sync_msg} |"
+          } >> "${GITHUB_STEP_SUMMARY}"
