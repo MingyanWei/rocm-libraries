@@ -41,9 +41,7 @@ jobs:
               -H "X-GitHub-Api-Version: 2022-11-28" \
               "https://api.github.com/repos/${REPO}/actions/workflows?per_page=100&page=${page}")
             count=$(echo "${resp}" | jq '.workflows | length')
-            if [ "${count}" -eq 0 ]; then
-              break
-            fi
+            [ "${count}" -eq 0 ] && break
             ids=$(echo "${resp}" | jq -r --arg self "${SELF_PATH}" \
               '.workflows[] | select(.state == "active" and .path != $self) | "\(.id)|\(.path)"')
             if [ -n "${ids}" ]; then
@@ -58,16 +56,15 @@ jobs:
                 disabled_count=$((disabled_count + 1))
               done <<< "${ids}"
             fi
-            if [ "${count}" -lt 100 ]; then
-              break
-            fi
+            [ "${count}" -lt 100 ] && break
             page=$((page + 1))
           done
           echo "Disabled ${disabled_count} active upstream workflow(s)."
 
       - name: Sync develop branch from ROCm/rocm-libraries
         env:
-          GH_TOKEN: ${{ secrets.SYNC_PAT || github.token }}
+          READ_TOKEN: ${{ github.token }}
+          WRITE_TOKEN: ${{ secrets.SYNC_PAT || github.token }}
           REPO: ${{ github.repository }}
           UPSTREAM_REPO: ROCm/rocm-libraries
           TARGET_BRANCH: develop
@@ -77,17 +74,36 @@ jobs:
 
           upstream_sha=$(curl -fsSL \
             -H "Accept: application/vnd.github+json" \
-            -H "Authorization: Bearer ${GH_TOKEN}" \
+            -H "Authorization: Bearer ${READ_TOKEN}" \
             -H "X-GitHub-Api-Version: 2022-11-28" \
             "https://api.github.com/repos/${UPSTREAM_REPO}/git/ref/heads/${TARGET_BRANCH}" | jq -r '.object.sha')
           before_sha=$(curl -fsSL \
             -H "Accept: application/vnd.github+json" \
-            -H "Authorization: Bearer ${GH_TOKEN}" \
+            -H "Authorization: Bearer ${READ_TOKEN}" \
             -H "X-GitHub-Api-Version: 2022-11-28" \
             "https://api.github.com/repos/${REPO}/git/ref/heads/${TARGET_BRANCH}" | jq -r '.object.sha')
 
           echo "Upstream (${UPSTREAM_REPO}:${TARGET_BRANCH}): ${upstream_sha}"
           echo "Fork before (${REPO}:${TARGET_BRANCH}):      ${before_sha}"
+
+          git_sync_branch() {
+            local force_flag="$1"
+            local auth_b64
+            auth_b64=$(printf 'x-access-token:%s' "${WRITE_TOKEN}" | base64 -w0)
+            rm -rf /tmp/sync.git
+            git -c http."https://github.com/".extraheader="AUTHORIZATION: basic ${auth_b64}" \
+              clone --bare --filter=blob:none --single-branch --branch "${TARGET_BRANCH}" \
+              "https://github.com/${REPO}.git" /tmp/sync.git
+            git -C /tmp/sync.git fetch --filter=blob:none \
+              "https://github.com/${UPSTREAM_REPO}.git" "${TARGET_BRANCH}:refs/remotes/upstream/${TARGET_BRANCH}"
+            if [ "${force_flag}" = "true" ]; then
+              git -C /tmp/sync.git -c http."https://github.com/".extraheader="AUTHORIZATION: basic ${auth_b64}" \
+                push --force origin "refs/remotes/upstream/${TARGET_BRANCH}:refs/heads/${TARGET_BRANCH}"
+            else
+              git -C /tmp/sync.git -c http."https://github.com/".extraheader="AUTHORIZATION: basic ${auth_b64}" \
+                push origin "refs/remotes/upstream/${TARGET_BRANCH}:refs/heads/${TARGET_BRANCH}"
+            fi
+          }
 
           if [ "${before_sha}" = "${upstream_sha}" ]; then
             sync_mode="already-up-to-date"
@@ -96,38 +112,44 @@ jobs:
           elif [ "${FORCE_RESET}" = "true" ]; then
             http_code=$(curl -sS -o /tmp/sync_resp.json -w "%{http_code}" -X PATCH \
               -H "Accept: application/vnd.github+json" \
-              -H "Authorization: Bearer ${GH_TOKEN}" \
+              -H "Authorization: Bearer ${WRITE_TOKEN}" \
               -H "X-GitHub-Api-Version: 2022-11-28" \
               "https://api.github.com/repos/${REPO}/git/refs/heads/${TARGET_BRANCH}" \
               -d "{\"sha\":\"${upstream_sha}\",\"force\":true}")
-            if [ "${http_code}" != "200" ]; then
-              echo "Force reset failed (HTTP ${http_code}):"
-              cat /tmp/sync_resp.json
-              exit 1
+            if [ "${http_code}" = "200" ]; then
+              sync_mode="force-reset"
+              sync_msg="Force-reset ${TARGET_BRANCH} to ${upstream_sha}."
+            else
+              echo "API force-reset returned HTTP ${http_code}, falling back to treeless git push --force..."
+              git_sync_branch "true"
+              sync_mode="git-force-reset"
+              sync_msg="Force-reset ${TARGET_BRANCH} to ${upstream_sha} via git push --force."
             fi
-            sync_mode="force-reset"
-            sync_msg="Force-reset ${TARGET_BRANCH} to ${upstream_sha}."
             echo "${sync_msg}"
           else
             http_code=$(curl -sS -o /tmp/sync_resp.json -w "%{http_code}" -X POST \
               -H "Accept: application/vnd.github+json" \
-              -H "Authorization: Bearer ${GH_TOKEN}" \
+              -H "Authorization: Bearer ${WRITE_TOKEN}" \
               -H "X-GitHub-Api-Version: 2022-11-28" \
               "https://api.github.com/repos/${REPO}/merge-upstream" \
               -d "{\"branch\":\"${TARGET_BRANCH}\"}")
-            if [ "${http_code}" != "200" ]; then
-              echo "merge-upstream failed (HTTP ${http_code}):"
-              cat /tmp/sync_resp.json
-              exit 1
+            if [ "${http_code}" = "200" ]; then
+              sync_mode=$(jq -r '.merge_type // "synced"' /tmp/sync_resp.json)
+              sync_msg=$(jq -r '.message // ""' /tmp/sync_resp.json)
+              echo "Result (${sync_mode}): ${sync_msg}"
+            else
+              echo "merge-upstream API returned HTTP ${http_code}, falling back to treeless git fetch + push..."
+              cat /tmp/sync_resp.json || true
+              git_sync_branch "false"
+              sync_mode="git-fast-forward"
+              sync_msg="Fast-forwarded ${TARGET_BRANCH} to ${upstream_sha} via git push."
+              echo "${sync_msg}"
             fi
-            sync_mode=$(jq -r '.merge_type // "synced"' /tmp/sync_resp.json)
-            sync_msg=$(jq -r '.message // ""' /tmp/sync_resp.json)
-            echo "Result (${sync_mode}): ${sync_msg}"
           fi
 
           after_sha=$(curl -fsSL \
             -H "Accept: application/vnd.github+json" \
-            -H "Authorization: Bearer ${GH_TOKEN}" \
+            -H "Authorization: Bearer ${READ_TOKEN}" \
             -H "X-GitHub-Api-Version: 2022-11-28" \
             "https://api.github.com/repos/${REPO}/git/ref/heads/${TARGET_BRANCH}" | jq -r '.object.sha')
 
