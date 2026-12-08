@@ -45,9 +45,9 @@ jobs:
               break
             fi
             ids=$(echo "${resp}" | jq -r --arg self "${SELF_PATH}" \
-              '.workflows[] | select(.state == "active" and .path != $self) | "\(.id)\t\(.path)"')
+              '.workflows[] | select(.state == "active" and .path != $self) | "\(.id)|\(.path)"')
             if [ -n "${ids}" ]; then
-              while IFS=$'	' read -r wf_id wf_path; do
+              while IFS='|' read -r wf_id wf_path; do
                 [ -z "${wf_id}" ] && continue
                 echo "Disabling inherited workflow: ${wf_path} (id=${wf_id})"
                 curl -fsSL -X PUT \
