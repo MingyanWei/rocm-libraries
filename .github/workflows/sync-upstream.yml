@@ -27,7 +27,7 @@ jobs:
     steps:
       - name: Disable inherited upstream CI workflows on fork
         env:
-          GH_TOKEN: ${{ secrets.SYNC_PAT || github.token }}
+          GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
@@ -144,3 +144,57 @@ jobs:
             echo "| Sync Mode | \`${sync_mode}\` |"
             echo "| Message | ${sync_msg} |"
           } >> "${GITHUB_STEP_SUMMARY}"
+
+      - name: Disable any newly synced upstream workflows and cancel stray runs
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          CUR_RUN_ID: ${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          SELF_PATH=".github/workflows/sync-upstream.yml"
+          page=1
+          while :; do
+            resp=$(curl -fsSL \
+              -H "Accept: application/vnd.github+json" \
+              -H "Authorization: Bearer ${GH_TOKEN}" \
+              -H "X-GitHub-Api-Version: 2022-11-28" \
+              "https://api.github.com/repos/${REPO}/actions/workflows?per_page=100&page=${page}")
+            count=$(echo "${resp}" | jq '.workflows | length')
+            [ "${count}" -eq 0 ] && break
+            ids=$(echo "${resp}" | jq -r --arg self "${SELF_PATH}" \
+              '.workflows[] | select(.state == "active" and .path != $self) | "\(.id)|\(.path)"')
+            if [ -n "${ids}" ]; then
+              while IFS='|' read -r wf_id wf_path; do
+                [ -z "${wf_id}" ] && continue
+                echo "Disabling newly synced workflow: ${wf_path} (id=${wf_id})"
+                curl -fsSL -X PUT \
+                  -H "Accept: application/vnd.github+json" \
+                  -H "Authorization: Bearer ${GH_TOKEN}" \
+                  -H "X-GitHub-Api-Version: 2022-11-28" \
+                  "https://api.github.com/repos/${REPO}/actions/workflows/${wf_id}/disable" < /dev/null
+              done <<< "${ids}"
+            fi
+            [ "${count}" -lt 100 ] && break
+            page=$((page + 1))
+          done
+
+          runs=$(curl -fsSL \
+            -H "Accept: application/vnd.github+json" \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            "https://api.github.com/repos/${REPO}/actions/runs?per_page=30")
+          cancel_ids=$(echo "${runs}" | jq -r --arg self "${SELF_PATH}" --arg cur "${CUR_RUN_ID}" \
+            '.workflow_runs[] | select((.status == "queued" or .status == "in_progress") and .path != $self and (.id | tostring) != $cur) | "\(.id)|\(.name)"')
+          if [ -n "${cancel_ids}" ]; then
+            while IFS='|' read -r run_id run_name; do
+              [ -z "${run_id}" ] && continue
+              echo "Cancelling stray upstream CI run: ${run_name} (id=${run_id})"
+              curl -fsSL -X POST \
+                -H "Accept: application/vnd.github+json" \
+                -H "Authorization: Bearer ${GH_TOKEN}" \
+                -H "X-GitHub-Api-Version: 2022-11-28" \
+                "https://api.github.com/repos/${REPO}/actions/runs/${run_id}/cancel" < /dev/null || true
+            done <<< "${cancel_ids}"
+          fi
